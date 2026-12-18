@@ -3,6 +3,50 @@
   <head>
     <meta charset="utf-8">
     <meta http-equiv="Content-Type" content="text/html; charset=utf-8">
+{{!
+	The engine files start downloading at page start, in parallel with PortalSDK.initialize();
+	EngineLoader.load still runs after it (window.runGame), so only the download moves earlier.
+	A <link rel="preload" as="fetch" crossorigin> matches how dmloader.js requests them (an
+	XMLHttpRequest, or fetch() for the wasm with html5.wasm_streaming), so Chromium (Android's
+	WebView, Chrome, Edge) hands the hinted response over instead of downloading again.
+	WebKit (iOS, Safari) does not, and would download every file twice, so it gets no hints.
+	test/preload counts the downloads of every file in both.
+	- The wasm and its glue follow Defold's own engine_template.html: bob sets DEFOLD_HAS_WASM_ENGINE
+	  from 1.13.2 on, and with the pthread engine bundled dmloader.js picks the wasm at runtime.
+	- The archive pieces are named only in archive_files.json, so the page reads it now and hints
+	  every piece at the URL the default archive_location_filter gives it on the first attempt.
+	  dmloader.js reads archive_files.json again later; the game hosts let browsers keep it a day.
+}}
+    <script>
+      (function () {
+        if (!/Chrome\/|Chromium\//.test(navigator.userAgent) || location.protocol === "file:") return;
+        var prefix = "{{{DEFOLD_ARCHIVE_LOCATION_PREFIX}}}";
+        var suffix = "{{{DEFOLD_ARCHIVE_LOCATION_SUFFIX}}}";
+        function hint(href) {
+          var link = document.createElement("link");
+          link.rel = "preload";
+          link.as = "fetch";
+          link.crossOrigin = "anonymous";
+          link.href = href;
+          document.head.appendChild(link);
+        }
+{{#DEFOLD_HAS_WASM_ENGINE}}
+{{^DEFOLD_HAS_WASM_PTHREAD_ENGINE}}
+        hint("{{exe-name}}_wasm.js");
+        hint("{{exe-name}}.wasm");
+{{/DEFOLD_HAS_WASM_PTHREAD_ENGINE}}
+{{/DEFOLD_HAS_WASM_ENGINE}}
+        fetch(prefix + "/archive_files.json" + suffix)
+          .then(function (response) { return response.ok ? response.json() : null; })
+          .then(function (description) {
+            if (!description || !Array.isArray(description.content)) return;
+            description.content.forEach(function (file) {
+              (file.pieces || []).forEach(function (piece) { hint(prefix + "/" + piece.name + suffix); });
+            });
+          })
+          .catch(function () {});
+      })();
+    </script>
     <title>{{project.title}} {{project.version}}</title>
     <style>
 		{{{DEFOLD_CUSTOM_CSS_INLINE}}}

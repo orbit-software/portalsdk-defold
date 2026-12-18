@@ -1,0 +1,11 @@
+{
+  "name": "portalsdk-defold-preload-test",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node run.mjs"
+  },
+  "devDependencies": {
+    "playwright": "1.62.1"
+  }
+}
