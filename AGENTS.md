@@ -43,6 +43,8 @@ sample/test project (`main/`, `game.project`).
 - The SDK script itself is loaded by the HTML template: `<script src="https://sdk.portalapp.games/sdk.umd.js">`,
   followed by `await PortalSDK.initialize(); await PortalSDK.initializeOverlay()` and a `window.startupConfig`
   (`isFullscreen`, `overlayPosition`). The template then defines `window.runGame` for the engine loader.
+  In Chromium the template hints the engine files with `<link rel="preload" as="fetch" crossorigin>` at page start
+  (the archive pieces after reading `archive_files.json`), so they download during `initialize()`.
   No `@orbit-software/sdk` npm package is referenced in this repo; only the UMD URL above.
 
 ## Build / test
@@ -50,6 +52,8 @@ sample/test project (`main/`, `game.project`).
   needs the Defold cloud/native builder (there is no local Makefile, bob.jar script, or CI workflow in the repo).
 - Runtime verification is only possible in a browser where `sdk.umd.js` loads: `main/main.script` prints results
   of every API call to the console.
+- `test/preload` (Node + Playwright, outside the library and in `.defignore`): renders the HTML template with a fake
+  bundle and checks the engine files download once, early, in Chromium and WebKit. See README.
 
 ## Release
 - Versions are git tags on `master`: `v0.1.3` ... `v0.1.9`, `v0.1.92` (latest). `game.project` `version = 0.1` is
