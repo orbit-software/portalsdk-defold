@@ -62,8 +62,14 @@ sample/test project (`main/`, `game.project`).
 ## Gotchas
 - `main.cpp` uses two different global objects (`CryptoSteamSDK` vs `PortalEmuSDK`); the HTML template only
   visibly provides `PortalSDK`. Whether `sdk.umd.js` also defines those aliases cannot be verified from this repo.
-- One-shot callbacks are stored in a single static slot per function; calling e.g. `get_config` twice before the
-  first reply overwrites (and leaks) the first callback.
+- One-shot callbacks are queued per function (`PendingCalls` in `main.cpp`) and the JS side answers every call once,
+  in call order per method (`PortalSDK._answerInOrder`), a failed one too: `nil` for config, profile, balances and
+  shop reads, `false` for ads, `{status = "error"}` for a purchase, `nil` for a promo code. Before this, a second
+  call before the first reply replaced the first callback and a failed request answered nothing; a game built on
+  an older tag keeps that until it takes a newer one.
+- `node --test test/` runs the JS bridge against a stubbed page (outside `portalsdk/`, so it ships nowhere). The
+  native side compiles only on the Defold build server: `java -jar bob.jar --platform wasm-web --variant debug
+  --build-server https://build.defold.com resolve build`.
 - `open_purchase_confirm_modal` in Lua always passes `useRect=false`; the positioned variant exists only in JS.
 - `get_balance`/`get_balance_coins` JSON-decode a bare number string, so `data` is a number, not a table.
 - `getValue`/`setValue` (async cloud KV) exist in JS but are not bound in `main.cpp`.
