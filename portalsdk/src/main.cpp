@@ -10,6 +10,141 @@
 #if defined(DM_PLATFORM_HTML5)
 
 #include <emscripten.h>
+#include <string.h>
+#include <dmsdk/dlib/array.h>
+
+//----------------------------------------
+//-- Answers
+//----------------------------------------
+
+// The Lua callbacks of one method still waiting for the page's answer, oldest first. The JS side
+// (lib/web/portalsdk.js) answers every call once, in call order per method, a failed one too, so a
+// call never takes another's answer and none waits forever when two overlap. Before, one callback
+// per method was kept: a second call replaced the first, and a failed request answered nothing.
+struct PendingCalls
+{
+    dmArray<dmScript::LuaCallbackInfo*> m_Waiting;
+};
+
+// Queues the callback function at the given stack index of the Lua call.
+static void AddCall(PendingCalls& calls, lua_State* L, int index)
+{
+    if (calls.m_Waiting.Full())
+    {
+        calls.m_Waiting.OffsetCapacity(4);
+    }
+    calls.m_Waiting.Push(dmScript::CreateCallback(L, index));
+}
+
+// The oldest waiting callback, taken off the queue; 0 when none waits or it can no longer be called.
+static dmScript::LuaCallbackInfo* TakeCall(PendingCalls& calls)
+{
+    if (calls.m_Waiting.Empty())
+    {
+        return 0;
+    }
+    dmScript::LuaCallbackInfo* callback = calls.m_Waiting[0];
+    for (uint32_t i = 1; i < calls.m_Waiting.Size(); ++i)
+    {
+        calls.m_Waiting[i - 1] = calls.m_Waiting[i];
+    }
+    calls.m_Waiting.Pop();
+    if (!dmScript::IsCallbackValid(callback))
+    {
+        dmLogError("PortalSDK callback is invalid. Use callback function as an argument.");
+        return 0;
+    }
+    return callback;
+}
+
+static void FinishAnswer(lua_State* L, dmScript::LuaCallbackInfo* callback)
+{
+    int numOfArgs = 2;
+    int ret = dmScript::PCall(L, numOfArgs, 0);
+    (void)ret;
+
+    dmScript::TeardownCallback(callback);
+    dmScript::DestroyCallback(callback);
+}
+
+// Calls the oldest waiting callback with (self, data): the JSON decoded, or nil when the call failed.
+static void AnswerJson(PendingCalls& calls, const char* data, const int length)
+{
+    dmScript::LuaCallbackInfo* callback = TakeCall(calls);
+    if (callback == 0)
+    {
+        return;
+    }
+    lua_State* L = dmScript::GetCallbackLuaContext(callback);
+
+    DM_LUA_STACK_CHECK(L, 0);
+
+    if (!dmScript::SetupCallback(callback))
+    {
+        return;
+    }
+
+    if (data == 0)
+    {
+        lua_pushnil(L);
+    }
+    else
+    {
+        dmScript::JsonToLua(L, data, length);
+    }
+
+    FinishAnswer(L, callback);
+}
+
+static void AnswerBool(PendingCalls& calls, const bool value)
+{
+    dmScript::LuaCallbackInfo* callback = TakeCall(calls);
+    if (callback == 0)
+    {
+        return;
+    }
+    lua_State* L = dmScript::GetCallbackLuaContext(callback);
+
+    DM_LUA_STACK_CHECK(L, 0);
+
+    if (!dmScript::SetupCallback(callback))
+    {
+        return;
+    }
+
+    lua_pushboolean(L, value);
+
+    FinishAnswer(L, callback);
+}
+
+// A string, or nil for none or an empty one.
+static void AnswerString(PendingCalls& calls, const char* value)
+{
+    dmScript::LuaCallbackInfo* callback = TakeCall(calls);
+    if (callback == 0)
+    {
+        return;
+    }
+    lua_State* L = dmScript::GetCallbackLuaContext(callback);
+
+    DM_LUA_STACK_CHECK(L, 0);
+
+    if (!dmScript::SetupCallback(callback))
+    {
+        return;
+    }
+
+    if (value == 0 || strcmp(value, "") == 0)
+    {
+        lua_pushnil(L);
+    }
+    else
+    {
+        lua_pushstring(L, value);
+    }
+
+    FinishAnswer(L, callback);
+}
 
 //----------------------------------------
 //-- Startup Events
@@ -31,39 +166,10 @@ static int GameReady(lua_State* L)
 
 typedef void (*IsAdEnabledCallback)(const bool enabled);
 extern "C" bool isAdEnabled(IsAdEnabledCallback callback);
-static dmScript::LuaCallbackInfo* isAdEnabledCallback = 0x0;
+static PendingCalls isAdEnabledCalls;
 static void PortalSDK_IsAdEnabledCallback(const bool enabled)
 {
-    if (!dmScript::IsCallbackValid(isAdEnabledCallback))
-    {
-        dmLogError("PortalSDK callback is invalid. Use callback function as an argument.");
-        return;
-    }
-
-    // Callback invoke...
-    lua_State* L = dmScript::GetCallbackLuaContext(isAdEnabledCallback);
-
-    DM_LUA_STACK_CHECK(L, 0);
-
-    if (!dmScript::SetupCallback(isAdEnabledCallback))
-    {
-        return;
-    }
-
-    lua_pushboolean(L, enabled);
-
-    int numOfArgs = 2;
-    int ret = dmScript::PCall(L, numOfArgs, 0);
-    (void)ret;
-
-    dmScript::TeardownCallback(isAdEnabledCallback);
-
-    if ((isAdEnabledCallback != 0x0))
-    {
-        dmScript::DestroyCallback(isAdEnabledCallback);
-        isAdEnabledCallback = 0x0;
-    }
-
+    AnswerBool(isAdEnabledCalls, enabled);
 }
 static int IsAdEnabled(lua_State* L)
 {
@@ -76,7 +182,7 @@ static int IsAdEnabled(lua_State* L)
 
     DM_LUA_STACK_CHECK(L, 0);
 
-    isAdEnabledCallback = dmScript::CreateCallback(L, 1);
+    AddCall(isAdEnabledCalls, L, 1);
 
     isAdEnabled((IsAdEnabledCallback)PortalSDK_IsAdEnabledCallback);
 
@@ -110,41 +216,11 @@ static int ReloadAd(lua_State* L)
 
 typedef void (*RequestAdCallback)(const bool success);
 extern "C" bool requestAd(RequestAdCallback callback, const char* placementId);
-static dmScript::LuaCallbackInfo* requestAdCallback = 0x0;
+static PendingCalls requestAdCalls;
 static void PortalSDK_RequestAdCallback(const bool success)
 {
-    if (!dmScript::IsCallbackValid(requestAdCallback))
-    {
-        dmLogError("PortalSDK callback is invalid. Use callback function as an argument.");
-        return;
-    }
-
-    // Callback invoke...
-    lua_State* L = dmScript::GetCallbackLuaContext(requestAdCallback);
-
-    DM_LUA_STACK_CHECK(L, 0);
-
-    if (!dmScript::SetupCallback(requestAdCallback))
-    {
-        return;
-    }
-
-    lua_pushboolean(L, success);
-
-    int numOfArgs = 2;
-    int ret = dmScript::PCall(L, numOfArgs, 0);
-    (void)ret;
-
-    dmScript::TeardownCallback(requestAdCallback);
-
-    if ((requestAdCallback != 0x0))
-    {
-        dmScript::DestroyCallback(requestAdCallback);
-        requestAdCallback = 0x0;
-    }
-
+    AnswerBool(requestAdCalls, success);
 }
-
 static int RequestAd(lua_State* L)
 {
     int type = lua_type(L, 1);
@@ -158,7 +234,7 @@ static int RequestAd(lua_State* L)
 
     const char* placementId = luaL_optstring(L, 2, 0);
 
-    requestAdCallback = dmScript::CreateCallback(L, 1);
+    AddCall(requestAdCalls, L, 1);
 
     requestAd((RequestAdCallback)PortalSDK_RequestAdCallback, placementId);
 
@@ -167,41 +243,11 @@ static int RequestAd(lua_State* L)
 
 typedef void (*RequestRewardAdCallback)(const bool success);
 extern "C" bool requestRewardAd(RequestRewardAdCallback callback, const char* placementId);
-static dmScript::LuaCallbackInfo* requestRewardAdCallback = 0x0;
+static PendingCalls requestRewardAdCalls;
 static void PortalSDK_RequestRewardAdCallback(const bool success)
 {
-    if (!dmScript::IsCallbackValid(requestRewardAdCallback))
-    {
-        dmLogError("PortalSDK callback is invalid. Use callback function as an argument.");
-        return;
-    }
-
-    // Callback invoke...
-    lua_State* L = dmScript::GetCallbackLuaContext(requestRewardAdCallback);
-
-    DM_LUA_STACK_CHECK(L, 0);
-
-    if (!dmScript::SetupCallback(requestRewardAdCallback))
-    {
-        return;
-    }
-
-    lua_pushboolean(L, success);
-
-    int numOfArgs = 2;
-    int ret = dmScript::PCall(L, numOfArgs, 0);
-    (void)ret;
-
-    dmScript::TeardownCallback(requestRewardAdCallback);
-
-    if ((requestRewardAdCallback != 0x0))
-    {
-        dmScript::DestroyCallback(requestRewardAdCallback);
-        requestRewardAdCallback = 0x0;
-    }
-
+    AnswerBool(requestRewardAdCalls, success);
 }
-
 static int RequestRewardAd(lua_State* L)
 {
     int type = lua_type(L, 1);
@@ -215,7 +261,7 @@ static int RequestRewardAd(lua_State* L)
 
     const char* placementId = luaL_optstring(L, 2, 0);
 
-    requestRewardAdCallback = dmScript::CreateCallback(L, 1);
+    AddCall(requestRewardAdCalls, L, 1);
 
     requestRewardAd((RequestRewardAdCallback)PortalSDK_RequestRewardAdCallback, placementId);
 
@@ -387,39 +433,10 @@ static int GetVersion(lua_State* L)
 //----------------------------------------;
 typedef void (*GetConfigCallback)(const char* data, const int length);
 extern "C" const char* getConfig(GetConfigCallback callback);
-static dmScript::LuaCallbackInfo* getConfigCallback = 0x0;
+static PendingCalls getConfigCalls;
 static void PortalSDK_GetConfigCallback(const char* data, const int length)
 {
-    if (!dmScript::IsCallbackValid(getConfigCallback))
-    {
-        dmLogError("PortalSDK callback is invalid. Use callback function as an argument.");
-        return;
-    }
-    
-    // Callback invoke...
-    lua_State* L = dmScript::GetCallbackLuaContext(getConfigCallback);
-
-    DM_LUA_STACK_CHECK(L, 0);
-
-    if (!dmScript::SetupCallback(getConfigCallback))
-    {
-        return;
-    }
-
-    dmScript::JsonToLua(L, data, length); 
-
-    int numOfArgs = 2;
-    int ret = dmScript::PCall(L, numOfArgs, 0);
-    (void)ret;
-
-    dmScript::TeardownCallback(getConfigCallback);
-
-    if ((getConfigCallback != 0x0))
-    {
-        dmScript::DestroyCallback(getConfigCallback);
-        getConfigCallback = 0x0;
-    }
-    
+    AnswerJson(getConfigCalls, data, length);
 }
 static int GetConfig(lua_State* L)
 {
@@ -432,7 +449,7 @@ static int GetConfig(lua_State* L)
     
     DM_LUA_STACK_CHECK(L, 0);
 
-    getConfigCallback = dmScript::CreateCallback(L, 1);
+    AddCall(getConfigCalls, L, 1);
 
     getConfig((GetConfigCallback)PortalSDK_GetConfigCallback);
 
@@ -443,39 +460,10 @@ static int GetConfig(lua_State* L)
 //----------------------------------------
 typedef void (*GetProfileCallback)(const char* data, const int length);
 extern "C" const char* getProfile(GetProfileCallback callback);
-static dmScript::LuaCallbackInfo* getProfileCallback = 0x0;
+static PendingCalls getProfileCalls;
 static void PortalSDK_GetProfileCallback(const char* data, const int length)
 {
-    if (!dmScript::IsCallbackValid(getProfileCallback))
-    {
-        dmLogError("PortalSDK callback is invalid. Use callback function as an argument.");
-        return;
-    }
-
-    // Callback invoke...
-    lua_State* L = dmScript::GetCallbackLuaContext(getProfileCallback);
-
-    DM_LUA_STACK_CHECK(L, 0);
-
-    if (!dmScript::SetupCallback(getProfileCallback))
-    {
-        return;
-    }
-
-    dmScript::JsonToLua(L, data, length); 
-
-    int numOfArgs = 2;
-    int ret = dmScript::PCall(L, numOfArgs, 0);
-    (void)ret;
-
-    dmScript::TeardownCallback(getProfileCallback);
-
-    if ((getProfileCallback != 0x0))
-    {
-        dmScript::DestroyCallback(getProfileCallback);
-        getProfileCallback = 0x0;
-    }
-
+    AnswerJson(getProfileCalls, data, length);
 }
 static int GetProfile(lua_State* L)
 {
@@ -488,7 +476,7 @@ static int GetProfile(lua_State* L)
 
     DM_LUA_STACK_CHECK(L, 0);
 
-    getProfileCallback = dmScript::CreateCallback(L, 1);
+    AddCall(getProfileCalls, L, 1);
 
     getProfile((GetProfileCallback)PortalSDK_GetProfileCallback);
 
@@ -498,39 +486,10 @@ static int GetProfile(lua_State* L)
 //----------------------------------------
 typedef void (*GetBalanceCallback)(const char* data, const int length);
 extern "C" const char* getBalance(GetBalanceCallback callback);
-static dmScript::LuaCallbackInfo* getBalanceCallback = 0x0;
+static PendingCalls getBalanceCalls;
 static void PortalSDK_GetBalanceCallback(const char* data, const int length)
 {
-    if (!dmScript::IsCallbackValid(getBalanceCallback))
-    {
-        dmLogError("PortalSDK callback is invalid. Use callback function as an argument.");
-        return;
-    }
-
-    // Callback invoke...
-    lua_State* L = dmScript::GetCallbackLuaContext(getBalanceCallback);
-
-    DM_LUA_STACK_CHECK(L, 0);
-
-    if (!dmScript::SetupCallback(getBalanceCallback))
-    {
-        return;
-    }
-
-    dmScript::JsonToLua(L, data, length); 
-
-    int numOfArgs = 2;
-    int ret = dmScript::PCall(L, numOfArgs, 0);
-    (void)ret;
-
-    dmScript::TeardownCallback(getBalanceCallback);
-
-    if ((getBalanceCallback != 0x0))
-    {
-        dmScript::DestroyCallback(getBalanceCallback);
-        getBalanceCallback = 0x0;
-    }
-
+    AnswerJson(getBalanceCalls, data, length);
 }
 static int GetBalance(lua_State* L)
 {
@@ -543,7 +502,7 @@ static int GetBalance(lua_State* L)
 
     DM_LUA_STACK_CHECK(L, 0);
 
-    getBalanceCallback = dmScript::CreateCallback(L, 1);
+    AddCall(getBalanceCalls, L, 1);
 
     getBalance((GetBalanceCallback)PortalSDK_GetBalanceCallback);
 
@@ -553,39 +512,10 @@ static int GetBalance(lua_State* L)
 //----------------------------------------
 typedef void (*GetBalanceCoinsCallback)(const char* data, const int length);
 extern "C" const char* getBalanceCoins(GetBalanceCoinsCallback callback);
-static dmScript::LuaCallbackInfo* getBalanceCoinsCallback = 0x0;
+static PendingCalls getBalanceCoinsCalls;
 static void PortalSDK_GetBalanceCoinsCallback(const char* data, const int length)
 {
-    if (!dmScript::IsCallbackValid(getBalanceCoinsCallback))
-    {
-        dmLogError("PortalSDK callback is invalid. Use callback function as an argument.");
-        return;
-    }
-
-    // Callback invoke...
-    lua_State* L = dmScript::GetCallbackLuaContext(getBalanceCoinsCallback);
-
-    DM_LUA_STACK_CHECK(L, 0);
-
-    if (!dmScript::SetupCallback(getBalanceCoinsCallback))
-    {
-        return;
-    }
-
-    dmScript::JsonToLua(L, data, length); 
-
-    int numOfArgs = 2;
-    int ret = dmScript::PCall(L, numOfArgs, 0);
-    (void)ret;
-
-    dmScript::TeardownCallback(getBalanceCoinsCallback);
-
-    if ((getBalanceCoinsCallback != 0x0))
-    {
-        dmScript::DestroyCallback(getBalanceCoinsCallback);
-        getBalanceCoinsCallback = 0x0;
-    }
-
+    AnswerJson(getBalanceCoinsCalls, data, length);
 }
 static int GetBalanceCoins(lua_State* L)
 {
@@ -598,7 +528,7 @@ static int GetBalanceCoins(lua_State* L)
 
     DM_LUA_STACK_CHECK(L, 0);
 
-    getBalanceCoinsCallback = dmScript::CreateCallback(L, 1);
+    AddCall(getBalanceCoinsCalls, L, 1);
 
     getBalanceCoins((GetBalanceCoinsCallback)PortalSDK_GetBalanceCoinsCallback);
 
@@ -659,43 +589,10 @@ static int GetStartParam(lua_State* L)
 //----------------------------------------
 typedef void (*GetPromoCodeCallback)(const char* promoCode);
 extern "C" void getPromoCode(GetPromoCodeCallback callback);
-static dmScript::LuaCallbackInfo* getPromoCodeCallback = 0x0;
+static PendingCalls getPromoCodeCalls;
 static void PortalSDK_GetPromoCodeCallback(const char* promoCode)
 {
-    if (!dmScript::IsCallbackValid(getPromoCodeCallback))
-    {
-        dmLogError("PortalSDK callback is invalid. Use callback function as an argument.");
-        return;
-    }
-
-    // Callback invoke...
-    lua_State* L = dmScript::GetCallbackLuaContext(getPromoCodeCallback);
-
-    DM_LUA_STACK_CHECK(L, 0);
-
-    if (!dmScript::SetupCallback(getPromoCodeCallback))
-    {
-        return;
-    }
-
-    if (promoCode == 0 || strcmp(promoCode, "") == 0) {
-        lua_pushnil(L);
-    } else {
-        lua_pushstring(L, promoCode);
-    }
-
-    int numOfArgs = 2;
-    int ret = dmScript::PCall(L, numOfArgs, 0);
-    (void)ret;
-
-    dmScript::TeardownCallback(getPromoCodeCallback);
-
-    if ((getPromoCodeCallback != 0x0))
-    {
-        dmScript::DestroyCallback(getPromoCodeCallback);
-        getPromoCodeCallback = 0x0;
-    }
-
+    AnswerString(getPromoCodeCalls, promoCode);
 }
 static int GetPromoCode(lua_State* L)
 {
@@ -708,13 +605,7 @@ static int GetPromoCode(lua_State* L)
 
     DM_LUA_STACK_CHECK(L, 0);
 
-    if (getPromoCodeCallback != 0x0)
-    {
-        dmScript::DestroyCallback(getPromoCodeCallback);
-        getPromoCodeCallback = 0x0;
-    }
-
-    getPromoCodeCallback = dmScript::CreateCallback(L, 1);
+    AddCall(getPromoCodeCalls, L, 1);
 
     getPromoCode((GetPromoCodeCallback)PortalSDK_GetPromoCodeCallback);
 
@@ -726,41 +617,11 @@ static int GetPromoCode(lua_State* L)
 typedef void (*OpenPurchaseConfirmModalCallback)(const char* data, const int length);
 extern "C" const char* openPurchaseConfirmModal(const int itemId, const bool useRect, const int x, const int y, 
                                                 const int width, const int height, OpenPurchaseConfirmModalCallback callback);
-static dmScript::LuaCallbackInfo* openPurchaseConfirmModalCallback = 0x0;
+static PendingCalls openPurchaseConfirmModalCalls;
 static void PortalSDK_OpenPurchaseConfirmModal(const char* data, const int length)
 {
-    if (!dmScript::IsCallbackValid(openPurchaseConfirmModalCallback))
-    {
-        dmLogError("PortalSDK callback is invalid. Use callback function as an argument.");
-        return;
-    }
-
-    // Callback invoke...
-    lua_State* L = dmScript::GetCallbackLuaContext(openPurchaseConfirmModalCallback);
-
-    DM_LUA_STACK_CHECK(L, 0);
-
-    if (!dmScript::SetupCallback(openPurchaseConfirmModalCallback))
-    {
-        return;
-    }
-
-    dmScript::JsonToLua(L, data, length); 
-
-    int numOfArgs = 2;
-    int ret = dmScript::PCall(L, numOfArgs, 0);
-    (void)ret;
-
-    dmScript::TeardownCallback(openPurchaseConfirmModalCallback);
-
-    if ((openPurchaseConfirmModalCallback != 0x0))
-    {
-        dmScript::DestroyCallback(openPurchaseConfirmModalCallback);
-        openPurchaseConfirmModalCallback = 0x0;
-    }
-
+    AnswerJson(openPurchaseConfirmModalCalls, data, length);
 }
-// extern "C" void openPurchaseConfirmModal(itemId, useRect, x, y, width, height, cb);
 static int OpenPurchaseConfirmModal(lua_State* L)
 {
     int type = lua_type(L, 2);
@@ -774,7 +635,7 @@ static int OpenPurchaseConfirmModal(lua_State* L)
 
     const int itemId = luaL_checkinteger(L, 1);
 
-    openPurchaseConfirmModalCallback = dmScript::CreateCallback(L, 2);
+    AddCall(openPurchaseConfirmModalCalls, L, 2);
 
     openPurchaseConfirmModal(itemId, false, 0, 0, 0, 0, (OpenPurchaseConfirmModalCallback)PortalSDK_OpenPurchaseConfirmModal);
 
@@ -784,39 +645,10 @@ static int OpenPurchaseConfirmModal(lua_State* L)
 
 typedef void (*GetShopItemsCallback)(const char* data, const int length);
 extern "C" const char* getShopItems(GetShopItemsCallback callback);
-static dmScript::LuaCallbackInfo* getShopItemsCallback = 0x0;
+static PendingCalls getShopItemsCalls;
 static void PortalSDK_GetShopItemsCallback(const char* data, const int length)
 {
-    if (!dmScript::IsCallbackValid(getShopItemsCallback))
-    {
-        dmLogError("PortalSDK callback is invalid. Use callback function as an argument.");
-        return;
-    }
-
-    // Callback invoke...
-    lua_State* L = dmScript::GetCallbackLuaContext(getShopItemsCallback);
-
-    DM_LUA_STACK_CHECK(L, 0);
-
-    if (!dmScript::SetupCallback(getShopItemsCallback))
-    {
-        return;
-    }
-
-    dmScript::JsonToLua(L, data, length); 
-
-    int numOfArgs = 2;
-    int ret = dmScript::PCall(L, numOfArgs, 0);
-    (void)ret;
-
-    dmScript::TeardownCallback(getShopItemsCallback);
-
-    if ((getShopItemsCallback != 0x0))
-    {
-        dmScript::DestroyCallback(getShopItemsCallback);
-        getShopItemsCallback = 0x0;
-    }
-
+    AnswerJson(getShopItemsCalls, data, length);
 }
 static int GetShopItems(lua_State* L)
 {
@@ -829,7 +661,7 @@ static int GetShopItems(lua_State* L)
 
     DM_LUA_STACK_CHECK(L, 0);
 
-    getShopItemsCallback = dmScript::CreateCallback(L, 1);
+    AddCall(getShopItemsCalls, L, 1);
 
     getShopItems((GetShopItemsCallback)PortalSDK_GetShopItemsCallback);
 
@@ -839,39 +671,10 @@ static int GetShopItems(lua_State* L)
 
 typedef void (*GetPurchasedShopItemsCallback)(const char* data, const int length);
 extern "C" const char* getPurchasedShopItems(GetPurchasedShopItemsCallback callback);
-static dmScript::LuaCallbackInfo* getPurchasedShopItemsCallback = 0x0;
+static PendingCalls getPurchasedShopItemsCalls;
 static void PortalSDK_GetPurchasedShopItemsCallback(const char* data, const int length)
 {
-    if (!dmScript::IsCallbackValid(getPurchasedShopItemsCallback))
-    {
-        dmLogError("PortalSDK callback is invalid. Use callback function as an argument.");
-        return;
-    }
-
-    // Callback invoke...
-    lua_State* L = dmScript::GetCallbackLuaContext(getPurchasedShopItemsCallback);
-
-    DM_LUA_STACK_CHECK(L, 0);
-
-    if (!dmScript::SetupCallback(getPurchasedShopItemsCallback))
-    {
-        return;
-    }
-
-    dmScript::JsonToLua(L, data, length); 
-
-    int numOfArgs = 2;
-    int ret = dmScript::PCall(L, numOfArgs, 0);
-    (void)ret;
-
-    dmScript::TeardownCallback(getPurchasedShopItemsCallback);
-
-    if ((getPurchasedShopItemsCallback != 0x0))
-    {
-        dmScript::DestroyCallback(getPurchasedShopItemsCallback);
-        getPurchasedShopItemsCallback = 0x0;
-    }
-
+    AnswerJson(getPurchasedShopItemsCalls, data, length);
 }
 static int GetPurchasedShopItems(lua_State* L)
 {
@@ -884,7 +687,7 @@ static int GetPurchasedShopItems(lua_State* L)
 
     DM_LUA_STACK_CHECK(L, 0);
 
-    getPurchasedShopItemsCallback = dmScript::CreateCallback(L, 1);
+    AddCall(getPurchasedShopItemsCalls, L, 1);
 
     getPurchasedShopItems((GetPurchasedShopItemsCallback)PortalSDK_GetPurchasedShopItemsCallback);
 

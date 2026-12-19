@@ -1,18 +1,39 @@
 var LIB = {
   
   $PortalSDK: {
-      _getConfigCallback: null,
-      _getProfileCallback: null,
-      _getBalanceCallback: null,
-      _getBalanceCoinsCallback: null,
-      _getPurchasedShopItemsCallback: null,
-      _getShopItemsCallback: null,
-      _openPurchaseConfirmModalCallback: null,
-      _requestAdCallback: null,
-      _requestRewardAdCallback: null,
       _onAdStartCallback: null,
       _onAdEndCallback: null,
-      _getPromoCodeCallback: null
+
+      // Every call that takes a callback is answered once, in call order per method, a failed one
+      // too: main.cpp keeps a queue of the Lua callbacks waiting per method and answers the
+      // oldest, so a call never takes another's answer and none waits forever. start() calls the
+      // SDK at once, so the request leaves now; only the answers wait their turn.
+      _chains: {},
+      _answerInOrder: function(method, start, answer) {
+        var result = new Promise(function(resolve) { resolve(start()); });
+        var previous = PortalSDK._chains[method] || Promise.resolve();
+        var answered = previous.then(function() {
+          return result.then(
+            function(value) { answer(value, true); },
+            function(error) {
+              console.warn('[PortalSDK] ' + method + ' failed', error);
+              answer(null, false);
+            });
+        });
+        // An answer that throws must not stop the answers after it.
+        PortalSDK._chains[method] = answered.catch(function() {});
+      },
+      // Calls a (data, length) callback with a UTF-8 copy of str, or (0, 0) for none: nil in Lua.
+      _answerJson: function(cb, str) {
+        if (str === null || str === undefined) {
+          {{{ makeDynCall("vii", "cb") }}}(0, 0);
+          return;
+        }
+        var bufferSize = lengthBytesUTF8(str) + 1;
+        var buffer = _malloc(bufferSize);
+        stringToUTF8(str, buffer, bufferSize);
+        {{{ makeDynCall("vii", "cb") }}}(buffer, bufferSize - 1);
+      }
   },
 
   //----------------------------------------
@@ -28,14 +49,8 @@ var LIB = {
   //----------------------------------------
   
   isAdEnabled: function(cb) {
-
-    PortalSDK._isAdEnabledCallback = cb;
-
-    window.CryptoSteamSDK.isAdEnabled().then(response => {
-        // dynCall_vi(cb, response);
-
-        {{{ makeDynCall("vi", "PortalSDK._isAdEnabledCallback")}}}(response);
-    });
+    PortalSDK._answerInOrder('isAdEnabled', function() { return window.CryptoSteamSDK.isAdEnabled(); },
+      function(response) { {{{ makeDynCall("vi", "cb") }}}(response === true); });
   },
   isAdRunning: function() {
     console.log('[PortalSDK] isAdRunning obsolete');
@@ -45,36 +60,24 @@ var LIB = {
     console.log('[PortalSDK] reloadAd obsolete');
   },
   requestAd: function(cb, placementId) {
-    
-    PortalSDK._requestAdCallback = cb;
-
     var options = {};
     var placement = placementId ? UTF8ToString(placementId) : "";
     if (placement) {
         options.placementId = placement;
     }
-
-    window.CryptoSteamSDK.requestAd(options).then(response => {
-        // dynCall_vi(cb, buffer);
-        {{{ makeDynCall("vi", "PortalSDK._requestAdCallback")}}}(response);
-    });
+    PortalSDK._answerInOrder('requestAd', function() { return window.CryptoSteamSDK.requestAd(options); },
+      function(response) { {{{ makeDynCall("vi", "cb") }}}(response === true); });
   },
   requestRewardAd: function(cb, placementId) {
-    
-    PortalSDK._requestRewardAdCallback = cb;
-
     var options = {};
     var placement = placementId ? UTF8ToString(placementId) : "";
     if (placement) {
         options.placementId = placement;
     }
-
-    window.CryptoSteamSDK.requestRewardAd(options).then(response => {
-        // dynCall_vi(cb, buffer);
-        {{{ makeDynCall("vi", "PortalSDK._requestRewardAdCallback")}}}(response);
-    });
+    PortalSDK._answerInOrder('requestRewardAd', function() { return window.CryptoSteamSDK.requestRewardAd(options); },
+      function(response) { {{{ makeDynCall("vi", "cb") }}}(response === true); });
   },
-  
+
   //----------------------------------------
   //-- SDK Information
   //----------------------------------------
@@ -93,77 +96,29 @@ var LIB = {
   //----------------------------------------
   
   getConfig: function(cb) {
-    
-    PortalSDK._getConfigCallback = cb;
-    
-    window.CryptoSteamSDK.getConfig().then(response => {
-       var str = JSON.stringify(response)
-       
-       var bufferSize = lengthBytesUTF8(str) + 1;
-       var buffer = _malloc(bufferSize);
-       stringToUTF8(str, buffer, bufferSize);
-       
-       // dynCall_vi(cb, buffer);
-
-        {{{ makeDynCall("vi", "PortalSDK._getConfigCallback")}}}(buffer, bufferSize - 1);
-    });
+    PortalSDK._answerInOrder('getConfig', function() { return window.CryptoSteamSDK.getConfig(); },
+      function(response, ok) { PortalSDK._answerJson(cb, ok ? JSON.stringify(response) : null); });
   },
-    
-   
+
   //----------------------------------------
   //-- User
   //----------------------------------------
   
   getProfile: function(cb) {
-
-    PortalSDK._getProfileCallback = cb;
-
-    window.CryptoSteamSDK.getProfile().then(response => {
-      
-      var str = JSON.stringify(response)
-      
-      var bufferSize = lengthBytesUTF8(str) + 1;
-      var buffer = _malloc(bufferSize);
-      stringToUTF8(str, buffer, bufferSize);
-      
-      // dynCall_vi(cb, buffer);
-      {{{ makeDynCall("vi", "PortalSDK._getProfileCallback")}}}(buffer, bufferSize - 1);
-    });
+    PortalSDK._answerInOrder('getProfile', function() { return window.CryptoSteamSDK.getProfile(); },
+      function(response, ok) { PortalSDK._answerJson(cb, ok ? JSON.stringify(response) : null); });
   },
-    
-    
+
   getBalance: function(cb) {
-
-    PortalSDK._getBalanceCallback = cb;
-
-    window.CryptoSteamSDK.getBalance().then(response => {
-       var str = response.balance_gems.toString()
-       
-       var bufferSize = lengthBytesUTF8(str) + 1;
-       var buffer = _malloc(bufferSize);
-       stringToUTF8(str, buffer, bufferSize);
-       
-       // dynCall_vi(cb, buffer);
-       {{{ makeDynCall("vi", "PortalSDK._getBalanceCallback")}}}(buffer, bufferSize - 1);
-    });
+    PortalSDK._answerInOrder('getBalance', function() { return window.CryptoSteamSDK.getBalance(); },
+      function(response, ok) { PortalSDK._answerJson(cb, ok ? String(response.balance_gems) : null); });
   },
-  
-  
+
   getBalanceCoins: function(cb) {
-
-      PortalSDK._getBalanceCoinsCallback = cb;
-
-      window.CryptoSteamSDK.getBalance().then(response => {
-         var str = response.balance_coins.toString()
-         
-         var bufferSize = lengthBytesUTF8(str) + 1;
-         var buffer = _malloc(bufferSize);
-         stringToUTF8(str, buffer, bufferSize);
-         
-         // dynCall_vi(cb, buffer);
-         {{{ makeDynCall("vi", "PortalSDK._getBalanceCoinsCallback")}}}(buffer, bufferSize - 1);
-      });
+    PortalSDK._answerInOrder('getBalanceCoins', function() { return window.CryptoSteamSDK.getBalance(); },
+      function(response, ok) { PortalSDK._answerJson(cb, ok ? String(response.balance_coins) : null); });
   },
+
   getLocale: function() {  
     var str = window.CryptoSteamSDK.getLocale();
     var bufferSize = lengthBytesUTF8(str) + 1;
@@ -193,123 +148,51 @@ var LIB = {
   //----------------------------------------
   
   getPromoCode: function(cb) {
-
-    PortalSDK._getPromoCodeCallback = cb;
-
-    window.CryptoSteamSDK.getPromoCode().then(response => {
-        var str = response || "";
-
+    PortalSDK._answerInOrder('getPromoCode', function() { return window.CryptoSteamSDK.getPromoCode(); },
+      function(response, ok) {
+        var str = ok && response ? response : "";
         var bufferSize = lengthBytesUTF8(str) + 1;
         var buffer = _malloc(bufferSize);
         stringToUTF8(str, buffer, bufferSize);
-
-        {{{ makeDynCall("vi", "PortalSDK._getPromoCodeCallback")}}}(buffer);
-    }).catch(response => {
-        var str = "";
-
-        var bufferSize = lengthBytesUTF8(str) + 1;
-        var buffer = _malloc(bufferSize);
-        stringToUTF8(str, buffer, bufferSize);
-
-        {{{ makeDynCall("vi", "PortalSDK._getPromoCodeCallback")}}}(buffer);
-    });
+        {{{ makeDynCall("vi", "cb") }}}(buffer);
+      });
   },
-  
+
   //----------------------------------------
   //-- IAP
   //----------------------------------------
   
   openPurchaseConfirmModal: function(itemId, useRect, x, y, width, height, cb) {
-    
-    PortalSDK._openPurchaseConfirmModalCallback = cb;
-
-    window.CryptoSteamSDK.getShopItems().then(response => {
-    
-      const item = response.find(item => item.id === itemId)
-      
-      if(!item) {
-          const str = "{ \"status\": " + "\"item not found\"" + "}";
-                   
-          const bufferSize = lengthBytesUTF8(str) + 1;
-          const buffer = _malloc(bufferSize);
-          stringToUTF8(str, buffer, bufferSize);
-          
-          // dynCall_vi(cb, buffer);
-          {{{ makeDynCall("vi", "PortalSDK._openPurchaseConfirmModalCallback")}}}(buffer, bufferSize - 1);
-          return;
-      }
-
-      
-      var rect = null;
-      
-      if(useRect) {
-        rect = { x, y, width, height }; 
-      } 
-   
-      window.CryptoSteamSDK.openPurchaseConfirmModal(item, rect).then(response => {
-           
-           var str;
-           try {
-            str = JSON.stringify(response);
-           }
-           catch(ex) {
-            str = "{ \"status\": " + "\"error\"" + "}";
-           }
-           
-           var bufferSize = lengthBytesUTF8(str) + 1;
-           var buffer = _malloc(bufferSize);
-           stringToUTF8(str, buffer, bufferSize);
-           
-           // dynCall_vi(cb, buffer);
-           {{{ makeDynCall("vi", "PortalSDK._openPurchaseConfirmModalCallback")}}}(buffer, bufferSize - 1);
-        }).catch(response => {
-           const str = "{ \"status\": " + "\"error\"" + "}";
-                      
-           var bufferSize = lengthBytesUTF8(str) + 1;
-           var buffer = _malloc(bufferSize);
-           stringToUTF8(str, buffer, bufferSize);
-           
-           // dynCall_vi(cb, buffer);
-           {{{ makeDynCall("vi", "PortalSDK._openPurchaseConfirmModalCallback")}}}(buffer, bufferSize - 1);
+    var rect = useRect ? { x: x, y: y, width: width, height: height } : null;
+    PortalSDK._answerInOrder('openPurchaseConfirmModal', function() {
+      return window.CryptoSteamSDK.getShopItems().then(function(items) {
+        var item = items.find(function(candidate) { return candidate.id === itemId; });
+        if (!item) return '{ "status": "item not found" }';
+        return window.CryptoSteamSDK.openPurchaseConfirmModal(item, rect).then(function(response) {
+          try {
+            return JSON.stringify(response);
+          } catch (ex) {
+            return '{ "status": "error" }';
+          }
         });
- 
-    })  
+      });
+    }, function(response, ok) {
+      PortalSDK._answerJson(cb, ok ? response : '{ "status": "error" }');
+    });
   },
 
   getShopItems: function(cb) {
-      
-      PortalSDK._getShopItemsCallback = cb;
-      
-      window.CryptoSteamSDK.getShopItems().then(response => {
-         
-          var str = "{ \"items\": " + JSON.stringify(response) + "}";
-          
-          var bufferSize = lengthBytesUTF8(str) + 1;
-          var buffer = _malloc(bufferSize);
-          stringToUTF8(str, buffer, bufferSize);
-          
-          // dynCall_vi(cb, buffer);
-          {{{ makeDynCall("vi", "PortalSDK._getShopItemsCallback")}}}(buffer, bufferSize - 1);
+    PortalSDK._answerInOrder('getShopItems', function() { return window.CryptoSteamSDK.getShopItems(); },
+      function(response, ok) {
+        PortalSDK._answerJson(cb, ok ? '{ "items": ' + JSON.stringify(response) + '}' : null);
       });
   },
-    
-  getPurchasedShopItems: function(cb) {
-      
-      PortalSDK._getPurchasedShopItemsCallback = cb;
 
-      window.CryptoSteamSDK.getPurchasedShopItems().then(response => {
-          
-          var str = JSON.stringify(response);
-          
-          var bufferSize = lengthBytesUTF8(str) + 1;
-          var buffer = _malloc(bufferSize);
-          stringToUTF8(str, buffer, bufferSize);
-          
-          //dynCall_vi(cb, buffer);
-          {{{ makeDynCall("vi", "PortalSDK._getPurchasedShopItemsCallback")}}}(buffer, bufferSize - 1);
-      });
+  getPurchasedShopItems: function(cb) {
+    PortalSDK._answerInOrder('getPurchasedShopItems',
+      function() { return window.CryptoSteamSDK.getPurchasedShopItems(); },
+      function(response, ok) { PortalSDK._answerJson(cb, ok ? JSON.stringify(response) : null); });
   },
-    
 
   //----------------------------------------
   //-- Cloud Saves
